@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/ognerezov/hot-core/console"
 )
 
 // Client reads AWS Organizations account tags through AWS CLI v2.
@@ -96,4 +98,62 @@ func awsOutput(ctx context.Context, region string, extraEnv []string, args ...st
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
 	}
 	return out, err
+}
+
+// CheckDeploymentAccount verifies the target against ambient AWS credentials and
+// an optional account reported by the deployment tool. A non-empty requiredTags
+// map enables Organizations checks using the client's tag-reader credentials.
+func (c Client) CheckDeploymentAccount(ctx context.Context, accountID, reportedAccountID string, requiredTags map[string]string) error {
+	console.BluePrintln("Checking target AWS account ID format")
+	if len(accountID) != 12 || strings.Trim(accountID, "0123456789") != "" {
+		return fmt.Errorf("target AWS account ID must have 12 digits")
+	}
+	console.BluePrintln(fmt.Sprintf("Deployment target account: %s", accountID))
+
+	if reportedAccountID == "" {
+		console.BluePrintln("Deployment tool did not report its AWS account. Continuing with STS identity check")
+	} else {
+		console.BluePrintln(fmt.Sprintf("Checking AWS account reported by the deployment tool: %s", reportedAccountID))
+		if reportedAccountID != accountID {
+			return fmt.Errorf("deployment tool reported AWS account %s, expected %s", reportedAccountID, accountID)
+		}
+	}
+
+	console.BluePrintln("Checking active AWS credentials with STS GetCallerIdentity")
+	callerAccount, err := CallerAccountID(ctx, c.Region)
+	if err != nil {
+		return err
+	}
+	if callerAccount != accountID {
+		return fmt.Errorf("active AWS credentials belong to account %s, expected %s", callerAccount, accountID)
+	}
+	console.BluePrintln(fmt.Sprintf("STS confirmed active AWS account: %s", accountID))
+
+	if len(requiredTags) == 0 {
+		return nil
+	}
+	if c.Profile != "" {
+		console.BluePrintln(fmt.Sprintf("Using AWS Organizations profile %q", c.Profile))
+	} else if c.RoleARN != "" {
+		console.BluePrintln(fmt.Sprintf("Using AWS Organizations tag-reader role %q", c.RoleARN))
+	} else {
+		console.BluePrintln(fmt.Sprintf("Using active AWS credentials to read Organizations tags"))
+	}
+
+	console.BluePrintln(fmt.Sprintf("Reading Organizations tags for account %s", accountID))
+	tags, err := c.AccountTags(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	for key, expected := range requiredTags {
+		actual, present := tags[key]
+		if !present {
+			return fmt.Errorf("account %s is missing required Organizations tag %q", accountID, key)
+		}
+		if actual != expected {
+			return fmt.Errorf("account %s has Organizations tag %s=%q, expected %q", accountID, key, actual, expected)
+		}
+	}
+	console.BluePrintln(fmt.Sprintf("Required Organizations tags verified for account %s", accountID))
+	return nil
 }
